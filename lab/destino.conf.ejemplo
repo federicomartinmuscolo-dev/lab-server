@@ -1,0 +1,5 @@
+# Dónde corre lab-server (lo lee lab/server.sh, que usa Claude desde Windows). Copialo como
+# lab/destino.conf y completalo: ese archivo no se versiona.
+SSH_HOST=usuario@IP-DE-TU-VM
+SSH_OPCIONES="-i $HOME/.ssh/TU_CLAVE -o IdentitiesOnly=yes"
+RUTA_REPO='~/lab-server'      # el clon del repo en la VM (comillas: el ~ lo expande la VM)

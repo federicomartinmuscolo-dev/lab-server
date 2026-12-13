@@ -1,0 +1,20 @@
+# Orden de los retos de lab-server. "@N Título" abre el módulo N; cada línea es un reto
+# (retos/<id>.sh). Los que todavía no tienen archivo se muestran "en preparación".
+@0 El pantallazo: tu primer día
+pantallazo
+@1 Llegar y orientarse
+quien-soy
+recursos
+mapa-del-servidor
+quien-entro
+@2 Trabajar sin romper
+leer-logs
+respaldo-antes
+editar-config
+traer-y-llevar
+@3 sudo con cuidado
+@4 Usuarios y grupos
+@5 Procesos y servicios
+@6 Paquetes
+@7 Red
+@8 Tareas programadas

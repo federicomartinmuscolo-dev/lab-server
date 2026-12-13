@@ -1,0 +1,642 @@
+#!/usr/bin/env bash
+# server — motor de lab-server: agarrar soltura en un servidor, con retos que van de lo simple a lo
+# complejo. El servidor es un contenedor LXD ($CT, "srv") en tu VM: entrás por SSH con la cuenta
+# alumno, que tiene sudo. Cada reto (retos/<id>.sh) arma una situación de trabajo con datos al azar
+# (una semilla) y tiene objetivos: preguntas (server responder) y tareas (el motor mira cómo quedó
+# el servidor). Tres modos por reto: guiado (con la guía), libre (solo el objetivo) y repaso.
+# El progreso va en progreso/server.json; solo lo escribe este motor.
+set -uo pipefail
+
+SRV_ROOT=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
+SRV_DATA=${SERVER_DATA:-$SRV_ROOT/progreso}
+SRV_HOME=${SERVER_HOME:-$HOME/.lab-server}         # ssh_config del alias srv y sus known_hosts
+SRV_LOCAL=${SERVER_LOCAL:-$HOME/telar}             # tu carpeta de trabajo en la VM (retos con scp)
+export TZ=${SERVER_TZ:-America/Argentina/Buenos_Aires}
+PROG=$SRV_DATA/server.json
+RETOS=${SERVER_RETOS:-$SRV_ROOT/retos}
+CT=${SERVER_CT:-srv}                               # las pruebas usan srv-qa (nunca tu servidor)
+IMAGEN=${SERVER_IMAGEN:-ubuntu:26.04}
+CUENTA=alumno
+CLAVE=${SERVER_CLAVE:-alumno}
+AULA_PROG=${SERVER_AULA:-$HOME/lab-linux-bidimension/progreso/aula.json}
+HIST=.historial-lab                                 # en el home de alumno y de root, adentro del servidor
+export CT SRV_LOCAL CUENTA CLAVE
+
+# shellcheck source=../motor/lib.sh
+source "$SRV_ROOT/motor/lib.sh"
+
+if [ -t 1 ]; then
+    B=$'\e[1m'; D=$'\e[2m'; V=$'\e[32m'; A=$'\e[33m'; RJ=$'\e[31m'; C=$'\e[36m'; N=$'\e[0m'
+else
+    B=""; D=""; V=""; A=""; RJ=""; C=""; N=""
+fi
+
+die() { echo "server: $*" >&2; exit 1; }
+
+# ── estado ──────────────────────────────────────────────────────────────────
+estado_init() {
+    command -v jq >/dev/null || die "falta jq (sudo apt install jq)"
+    mkdir -p "$SRV_DATA"
+    [ -s "$PROG" ] || echo '{"version":1,"retos":{},"actual":null,"historial":[]}' > "$PROG"
+}
+jqr() { jq -r "$@" "$PROG"; }
+jqw() {
+    local tmp; tmp=$(mktemp "$PROG.XXXXXX")
+    if jq "$@" "$PROG" > "$tmp"; then mv "$tmp" "$PROG"; else rm -f "$tmp"; die "no pude escribir $PROG"; fi
+}
+hoy() { date +%F; }
+ahora() { date +%s; }
+act() { jqr ".actual.$1"; }
+hay_reto() { [ "$(jqr '.actual != null')" = true ]; }
+abierto() { [ "$(act estado)" = abierto ]; }
+requiere_reto() {
+    estado_init
+    hay_reto || die "no hay un reto en curso. Mirá el mapa (server mapa) o empezá: server empezar"
+}
+
+# ── los retos ───────────────────────────────────────────────────────────────
+# retos/orden.txt: "@N Título del módulo" abre un módulo; las demás líneas son ids de retos
+retos_orden() { grep -v -E '^\s*(#|@|$)' "$RETOS/orden.txt" | while read -r id; do [ -f "$RETOS/$id.sh" ] && echo "$id"; done; }
+reto_archivo() { local f=$RETOS/$1.sh; [ -f "$f" ] || die "no existe el reto '$1' (mirá: server mapa)"; printf '%s' "$f"; }
+reto_meta() { ( source "$(reto_archivo "$1")"; eval "printf '%s' \"\${$2:-}\"" ); }
+modulo_titulo() { sed -n "s/^@$1 //p" "$RETOS/orden.txt" | head -n 1; }
+
+# lecciones del Aula (lab-linux-bidimension) que faltan para abrir el reto
+reto_faltan() {
+    [ "${SERVER_LIBRE:-0}" = 1 ] && return 0
+    local l out=""
+    for l in $(reto_meta "$1" RETO_REQUIERE); do
+        [ -s "$AULA_PROG" ] && [ "$(jq -r --arg l "$l" '.lecciones[$l].estado // ""' "$AULA_PROG")" = aprobada ] && continue
+        out+="$l "
+    done
+    printf '%s' "${out% }"
+}
+
+# en_reto ID NIVEL SEMILLA 'CÓDIGO' → corre código del reto con su plan armado (misma semilla: los
+# mismos datos al preparar, al verificar y al mostrar la solución)
+en_reto() {
+    local id=$1 nivel=$2 semilla=$3 codigo=$4
+    (
+        declare -a OBJ_TXT=() OBJ_TIPO=() PISTA1=() PISTA2=() PISTA3=() SOL=() GUIA_TIT=()
+        source "$(reto_archivo "$id")"
+        NIVEL=$nivel; SEMILLA=$semilla; RANDOM=$semilla
+        plan
+        eval "$codigo"
+    )
+}
+en_actual() { en_reto "$(act reto)" "$(act nivel)" "$(act semilla)" "$1"; }
+n_objetivos() { en_actual 'echo $(( ${#OBJ_TXT[@]} ))'; }
+
+# ── el servidor ─────────────────────────────────────────────────────────────
+# lo que se agrega al .bashrc de alumno y de root: registra los comandos (para el mentor)
+_bashrc_lab() {
+    cat <<'EOF'
+# >>> lab-server >>>
+__lab_log() {
+    local rc=$? h num cmd
+    h=$(HISTTIMEFORMAT='' builtin history 1)
+    if [[ "$h" =~ ^[[:space:]]*([0-9]+)[*]?[[:space:]]+(.*)$ ]]; then
+        num=${BASH_REMATCH[1]}; cmd=${BASH_REMATCH[2]}
+        if [ -n "${__lab_ultimo:-}" ] && [ "$num" != "$__lab_ultimo" ] && [ -n "$cmd" ]; then
+            cmd=${cmd//$'\t'/ }
+            printf '%s\t%s\t%s\t%s\n' "$EPOCHSECONDS" "$rc" "$PWD" "$cmd" >> ~/.historial-lab
+        fi
+        __lab_ultimo=$num
+    else
+        __lab_ultimo=${__lab_ultimo:-0}   # historia vacía (primera sesión): el próximo comando es el 1
+    fi
+    return $rc
+}
+PROMPT_COMMAND="__lab_log${PROMPT_COMMAND:+; $PROMPT_COMMAND}"
+# <<< lab-server <<<
+EOF
+}
+
+srv_esperar() {
+    local k
+    for (( k = 0; k < 150; k++ )); do lxc exec "$CT" -- test -e /etc/passwd >/dev/null 2>&1 </dev/null && break; sleep 0.2; done
+    lxc exec "$CT" -- cloud-init status --wait >/dev/null 2>&1 </dev/null
+    for (( k = 0; k < 50; k++ )); do en_srv 'systemctl is-active -q ssh' >/dev/null 2>&1 && break; sleep 0.2; done
+    return 0
+}
+srv_tiene_limpio() { [[ $(lxcn info "$CT" 2>/dev/null) =~ [[:space:]]limpio[[:space:]] ]]; }
+
+# srv_base → crea el servidor y su snapshot limpio, si no existen (la primera vez, 1 o 2 minutos)
+srv_base() {
+    command -v lxc >/dev/null 2>&1 || die "falta LXD (lxc): lab-server levanta su servidor con LXD (ver README)"
+    if lxcn info "$CT" >/dev/null 2>&1; then
+        srv_tiene_limpio && return 0
+    else
+        echo "${D}Armando el servidor por primera vez (1 o 2 minutos; las próximas veces, segundos)…${N}" >&2
+        lxcn launch "$IMAGEN" "$CT" </dev/null >/dev/null 2>&1 \
+            || die "no pude crear el servidor $CT. ¿Hay espacio (df -h /)? ¿Red para bajar la imagen $IMAGEN?"
+    fi
+    lxcn start "$CT" >/dev/null 2>&1
+    srv_esperar
+    {
+        echo "set -e"
+        echo "id $CUENTA >/dev/null 2>&1 || useradd -m -s /bin/bash -c 'Alumno (practica)' -G sudo,adm $CUENTA"
+        echo "echo '$CUENTA:$CLAVE' | chpasswd"
+        echo "rm -f /etc/ssh/sshd_config.d/60-cloudimg-settings.conf"
+        echo "printf 'PasswordAuthentication yes\nKbdInteractiveAuthentication no\n' > /etc/ssh/sshd_config.d/10-lab-server.conf"
+        echo "ln -sf /usr/share/zoneinfo/$TZ /etc/localtime; echo $TZ > /etc/timezone; systemctl restart rsyslog"
+        echo "systemctl restart ssh"
+        echo "for h in /home/$CUENTA /root; do cat >> \$h/.bashrc <<'FIN_BASHRC'"
+        _bashrc_lab
+        echo "FIN_BASHRC"
+        echo "done"
+        echo "install -o $CUENTA -g $CUENTA -m 600 /dev/null /home/$CUENTA/$HIST"
+        echo "install -m 600 /dev/null /root/$HIST"
+        echo "chmod -x /etc/update-motd.d/50-motd-news /etc/update-motd.d/10-help-text 2>/dev/null || true"
+        echo "printf '\n  Cooperativa El Telar · servidor de práctica (lab-server)\n  Si rompés algo: desde tu VM, server reiniciar.\n\n' > /etc/motd"
+    } | lxc exec "$CT" -- bash >/dev/null 2>&1 || die "no pude preparar la cuenta $CUENTA en $CT"
+    lxcn snapshot "$CT" limpio >/dev/null 2>&1 || die "no pude sacar el snapshot limpio de $CT (¿espacio en disco?)"
+}
+
+# srv_restaurar → vuelve al snapshot limpio y espera a que arranque
+srv_restaurar() {
+    lxcn restore "$CT" limpio >/dev/null 2>&1 || return 1
+    lxcn start "$CT" >/dev/null 2>&1
+    srv_esperar
+}
+srv_encendido() {
+    lxcn info "$CT" >/dev/null 2>&1 || die "el servidor $CT no existe: empezá un reto (server empezar) y se arma solo"
+    if [[ $(lxcn info "$CT" 2>/dev/null) != *"Status: RUNNING"* ]]; then lxcn start "$CT" >/dev/null 2>&1; srv_esperar; fi
+}
+srv_ip() { lxcn list "$CT" -c 4 --format csv 2>/dev/null | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' | head -n 1; }
+
+# el alias "ssh srv": ~/.lab-server/ssh_config (install.sh lo incluye desde ~/.ssh/config)
+escribir_ssh_config() {
+    local ip; ip=$(srv_ip)
+    [ -n "$ip" ] || return 0
+    mkdir -p "$SRV_HOME"
+    cat > "$SRV_HOME/ssh_config" <<EOF
+# lo escribe lab-server (server empezar): el alias "ssh srv" apunta a tu servidor de práctica
+Host srv
+    HostName $ip
+    User $CUENTA
+    UserKnownHostsFile $SRV_HOME/known_hosts
+EOF
+}
+
+# levantar → snapshot limpio + el escenario del reto en curso
+levantar() {
+    srv_base
+    srv_restaurar || die "no pude restaurar el servidor $CT"
+    en_actual 'preparar' >/dev/null || die "falló la preparación del reto $(act reto)"
+    en_srv "install -o $CUENTA -g $CUENTA -m 600 /dev/null /home/$CUENTA/$HIST; install -m 600 /dev/null /root/$HIST" >/dev/null 2>&1
+    escribir_ssh_config
+}
+
+# ── mostrar ─────────────────────────────────────────────────────────────────
+modo_txt() { case $1 in guiado) echo "guiado (con la guía)" ;; libre) echo "libre (solo el objetivo)" ;; repaso) echo "repaso" ;; esac; }
+
+cmd_acceso() {
+    local ip; ip=$(srv_ip)
+    echo "${B}Cómo entrar al servidor${N} ${D}(desde la terminal de tu VM)${N}"
+    echo "  ssh $CUENTA@${ip:-<sin IP: server servidor estado>}     contraseña: $CLAVE"
+    if [ -s "$SRV_HOME/ssh_config" ] && grep -qs "Include $SRV_HOME/ssh_config" "$HOME/.ssh/config"; then
+        echo "  o el atajo:  ssh srv"
+    fi
+    echo "  ${D}Para volver a tu VM: exit${N}"
+}
+
+objetivos() {
+    local n tot hecho tipo
+    tot=$(n_objetivos)
+    for (( n = 1; n <= tot; n++ )); do
+        hecho=$(jqr --arg n "$n" '.actual.hechos[$n] // false')
+        tipo=$(en_actual "printf '%s' \"\${OBJ_TIPO[$n]:-tarea}\"")
+        if [ "$hecho" = true ]; then printf '  %s✔%s ' "$V" "$N"; else printf '  · '; fi
+        en_actual "printf '%s' \"\${OBJ_TXT[$n]}\"" | awk -v n="$n" 'NR == 1 { print n ". " $0; next } { print "     " $0 }'
+        [ "$tipo" = pregunta ] && [ "$hecho" != true ] && echo "     ${D}→ server responder $n <tu respuesta>${N}"
+    done
+}
+
+cmd_mision() {
+    requiere_reto
+    local id modo mod; id=$(act reto); modo=$(act modo); mod=$(reto_meta "$id" RETO_MODULO)
+    echo "${B}${C}══ $(reto_meta "$id" RETO_TITULO)${N}"
+    echo "${D}reto $id · módulo $mod: $(modulo_titulo "$mod") · modo $(modo_txt "$modo") · referencia $(reto_meta "$id" RETO_MINUTOS) min${N}"
+    abierto || echo "${A}(este reto ya está cerrado: server dm para el después, server siguiente para seguir)${N}"
+    echo
+    en_actual historia
+    echo
+    cmd_acceso
+    echo
+    echo "${B}Objetivos${N}"
+    objetivos
+    echo
+    if [ "$modo" = guiado ]; then
+        echo "${A}Modo guiado:${N} empezá por la guía: ${B}server guia${N} (va por partes). Probá todo en el servidor."
+    fi
+    echo "${D}Cuando creas que está: server check · ayuda: server pista · si rompiste algo: server reiniciar${N}"
+}
+
+cmd_guia() {
+    requiere_reto
+    local n=${1:-} tot vistas
+    tot=$(en_actual 'echo $(( ${#GUIA_TIT[@]} ))')
+    (( tot > 0 )) || die "este reto no tiene guía"
+    if [ "$n" = lista ] || [ "$n" = indice ]; then
+        echo "${B}La guía de este reto${N}"
+        en_actual 'for k in "${!GUIA_TIT[@]}"; do echo "  $k. ${GUIA_TIT[k]}"; done'
+        echo "${D}Leé una parte: server guia N · la siguiente: server guia${N}"
+        return
+    fi
+    if [ -z "$n" ]; then
+        vistas=$(jqr '.actual.guia | length')
+        n=$(( vistas + 1 )); (( n > tot )) && n=$tot
+    fi
+    [[ "$n" =~ ^[0-9]+$ ]] && (( n >= 1 && n <= tot )) || die "la guía tiene $tot partes: server guia [1-$tot]"
+    if [ "$(act modo)" != guiado ] && abierto && [ "$(jqr '.actual.guia | length')" = 0 ]; then
+        echo "${A}(modo $(act modo): mirar la guía queda anotado, como una pista)${N}"
+    fi
+    jqw --argjson n "$n" '.actual.guia = ((.actual.guia + [$n]) | unique)'
+    echo "${B}${C}── Guía $n/$tot · $(en_actual "printf '%s' \"\${GUIA_TIT[$n]}\"")${N}"
+    echo
+    en_actual "guia_$n"
+    echo
+    if (( n < tot )); then echo "${D}Siguiente parte: server guia · índice: server guia lista${N}"
+    else echo "${D}Terminaste la guía. A trabajar: server (los objetivos) · server check cuando creas que está${N}"; fi
+}
+
+# ── evaluar ─────────────────────────────────────────────────────────────────
+# evaluar_obj N → corre verificar_N con la respuesta guardada; imprime los [PASS]/[FAIL] y la línea
+# [RESUMEN] pass=… fail=…
+evaluar_obj() {
+    local n=$1 resp
+    resp=$(jqr --arg n "$n" '.actual.respuestas[$n] // ""')
+    RESP=$resp en_actual "_PASS=0; _FAIL=0; RESP=\$RESP; verificar_$n; echo \"[RESUMEN] pass=\$_PASS fail=\$_FAIL\"" 2>&1
+}
+_fallas() { sed -n 's/^\[RESUMEN\] pass=[0-9]* fail=\([0-9]*\)$/\1/p' <<< "$1"; }
+_mostrar() { grep -v '^\[RESUMEN\]' <<< "$1" | sed -e "s/^\[PASS\]/     ${V}[PASS]${N}/" -e "s/^\[FAIL\]/     ${RJ}[FAIL]${N}/" -e 's/^       /            /'; }
+
+cmd_responder() {
+    requiere_reto
+    abierto || die "el reto ya está cerrado"
+    local n=${1:-}; shift || true
+    local resp="$*" tot tipo out f
+    tot=$(n_objetivos)
+    [[ "$n" =~ ^[0-9]+$ ]] && (( n >= 1 && n <= tot )) || die "uso: server responder N <respuesta>   (N de 1 a $tot)"
+    tipo=$(en_actual "printf '%s' \"\${OBJ_TIPO[$n]:-tarea}\"")
+    [ "$tipo" = pregunta ] || die "el objetivo $n es una tarea, no una pregunta: hacela en el servidor y después server check"
+    [ -n "$resp" ] || die "falta la respuesta: server responder $n <respuesta>"
+    [ "$(jqr --arg n "$n" '.actual.hechos[$n] // false')" = true ] && { echo "El objetivo $n ya estaba bien respondido."; return; }
+    srv_encendido
+    jqw --arg n "$n" --arg r "$resp" '.actual.respuestas[$n] = $r | .actual.intentos[$n] = ((.actual.intentos[$n] // 0) + 1)'
+    out=$(evaluar_obj "$n"); f=$(_fallas "$out")
+    if [ "$f" = 0 ]; then
+        jqw --arg n "$n" '.actual.hechos[$n] = true'
+        echo "${V}✔ Objetivo $n: correcto.${N}"
+        _quedan
+    else
+        echo "${RJ}✘ Objetivo $n: no es eso.${N} Volvé a mirar en el servidor; ayuda: server pista $n"
+    fi
+}
+
+_quedan() {
+    local tot n q=0
+    tot=$(n_objetivos)
+    for (( n = 1; n <= tot; n++ )); do [ "$(jqr --arg n "$n" '.actual.hechos[$n] // false')" = true ] || q=$(( q + 1 )); done
+    if (( q == 0 )); then echo "Están todos: cerralo con ${B}server check${N}"; else echo "${D}Quedan $q objetivo(s): server${N}"; fi
+}
+
+cmd_check() {
+    requiere_reto
+    srv_encendido
+    local tot n out f ok=0 tipo
+    tot=$(n_objetivos)
+    for (( n = 1; n <= tot; n++ )); do
+        tipo=$(en_actual "printf '%s' \"\${OBJ_TIPO[$n]:-tarea}\"")
+        if [ "$tipo" = pregunta ] && [ "$(jqr --arg n "$n" '.actual.hechos[$n] // false')" = true ]; then
+            echo "  ${V}✔${N} $n. (respondida)"; ok=$(( ok + 1 )); continue
+        fi
+        out=$(evaluar_obj "$n"); f=$(_fallas "$out")
+        if [ "$f" = 0 ]; then
+            echo "  ${V}✔${N} $n."; ok=$(( ok + 1 ))
+            abierto && jqw --arg n "$n" '.actual.hechos[$n] = true'
+        else
+            echo "  ${RJ}✘${N} $n."
+            [ "$tipo" = pregunta ] && [ -z "$(jqr --arg n "$n" '.actual.respuestas[$n] // ""')" ] \
+                && { echo "     ${D}sin responder: server responder $n <respuesta>${N}"; continue; }
+            _mostrar "$out"
+            # una tarea que andaba y se rompió deja de contar
+            abierto && jqw --arg n "$n" '.actual.hechos[$n] = false'
+        fi
+    done
+    echo
+    if ! abierto; then echo "${D}($ok/$tot · el reto ya estaba cerrado)${N}"; (( ok == tot )); return; fi
+    jqw '.actual.checks += 1'
+    if (( ok < tot )); then
+        echo "${A}$ok/$tot objetivos.${N} Seguí; ayuda: server pista"
+        return 1
+    fi
+    registrar superado
+    echo "${B}${V}✔ Reto superado en $(mmss "$REG_SEG")${N} · $(etiqueta "$REG_RES")"
+    echo "  El después (lo que tipeaste, conceptos, preguntas): server dm · o pedíselo al mentor (/mentor)"
+    echo "  Siguiente: server siguiente"
+}
+mmss() { printf '%d:%02d' $(( $1 / 60 )) $(( $1 % 60 )); }
+etiqueta() {
+    case $1 in
+        limpio) echo "${V}LIMPIO${N}" ;;
+        guia)   echo "${A}con la guía${N} (en modo libre)" ;;
+        pista*) echo "${A}con pista ${1#pista}${N}" ;;
+        solucion) echo "${A}con la solución a la vista${N}" ;;
+        *) echo "$1" ;;
+    esac
+}
+
+# registrar superado|visto → resultado del reto en curso, en .retos y en .historial
+registrar() {
+    local tipo=$1 seg pmax res id modo reg
+    id=$(act reto); modo=$(act modo)
+    seg=$(( $(ahora) - $(act inicio) ))
+    pmax=$(jqr '[.actual.pistas[]?] | max // 0')
+    if [ "$tipo" = visto ]; then res=solucion
+    elif (( pmax > 0 )); then res=pista$pmax
+    elif [ "$modo" != guiado ] && [ "$(jqr '.actual.guia | length')" != 0 ]; then res=guia
+    else res=limpio
+    fi
+    reg=$(jq -n --arg f "$(hoy)" --arg id "$id" --arg m "$modo" --argjson nv "$(act nivel)" --arg v "$(act variante)" \
+        --argjson i "$(act inicio)" --argjson s "$seg" --argjson p "$pmax" --arg r "$res" \
+        --argjson k "$(act checks)" --argjson z "$(act reinicios)" \
+        '{fecha:$f, reto:$id, modo:$m, nivel:$nv, variante:$v, inicio:$i, segundos:$s, pista:$p, checks:$k, reinicios:$z, resultado:$r}')
+    jqw --arg id "$id" --arg m "$modo" --argjson reg "$reg" --arg est "$tipo" '
+        .retos[$id] = ((.retos[$id] // {veces:0, modos:{}})
+            | .veces += 1 | .ultimo = $reg.fecha
+            | if $reg.resultado != "solucion" then .modos[$m] = ((.modos[$m] // {}) + {hecho:true, fecha:$reg.fecha}
+                | .mejor = ([.mejor // 999999, $reg.segundos] | min)) else . end)
+        | .actual.estado = (if $est == "visto" then "visto" else "superado" end)
+        | .actual.segundos = $reg.segundos
+        | .historial += [$reg]'
+    REG_RES=$res; REG_SEG=$seg
+}
+
+cmd_pista() {
+    requiere_reto
+    abierto || die "el reto ya está cerrado: las pistas no hacen falta"
+    local n=${1:-} tot k actual txt
+    tot=$(n_objetivos)
+    if [ -z "$n" ]; then   # el primer objetivo que falta
+        for (( k = 1; k <= tot; k++ )); do [ "$(jqr --arg k "$k" '.actual.hechos[$k] // false')" = true ] || { n=$k; break; }; done
+        [ -n "$n" ] || die "ya están todos los objetivos: server check"
+    fi
+    [[ "$n" =~ ^[0-9]+$ ]] && (( n >= 1 && n <= tot )) || die "uso: server pista [N]   (N de 1 a $tot)"
+    actual=$(jqr --arg n "$n" '.actual.pistas[$n] // 0')
+    k=$(( actual + 1 )); (( k > 3 )) && k=3
+    jqw --arg n "$n" --argjson k "$k" '.actual.pistas[$n] = ([.actual.pistas[$n] // 0, $k] | max)'
+    echo "${B}Pista $k/3 · objetivo $n${N} ${D}(queda anotada; la 3 es el manual)${N}"
+    echo
+    case $k in
+        1) en_actual "printf '%s\n' \"\${PISTA1[$n]:-¿Qué te pide exactamente? Releé el objetivo y mirá dónde estás parado (pwd, ls).}\"" ;;
+        2) en_actual "printf '%s\n' \"\${PISTA2[$n]:-Buscá en man el comando que creas que sirve.}\"" ;;
+        3) en_actual "if declare -F pista3_$n >/dev/null; then pista3_$n; else printf '%s\n' \"\${PISTA3[$n]:-La última salida: server solucion}\"; fi" ;;
+    esac
+    (( k == 3 )) && echo && echo "${D}No hay más pistas para este objetivo: si seguís trabado, server solucion${N}"
+    return 0
+}
+
+cmd_solucion() {
+    requiere_reto
+    if abierto; then
+        registrar visto
+        echo "${A}Cerré el reto con la solución a la vista.${N} Hacelo igual en el servidor: escribirlo con las manos cuenta."
+        echo
+    fi
+    echo "${B}Una solución (hay otras)${N}"
+    echo
+    en_actual 'for k in "${!SOL[@]}"; do printf "%s.\n%s\n\n" "$k" "${SOL[k]}"; done'
+    echo "${D}Después: server dm (el después) · server siguiente${N}"
+}
+
+cmd_reiniciar() {
+    requiere_reto
+    echo "${D}Restaurando el servidor y armando el mismo reto (unos segundos)…${N}"
+    levantar
+    abierto && jqw '.actual.reinicios += 1
+        | .actual.hechos = (.actual.hechos | with_entries(select(.value == true)))'
+    # las tareas se vuelven a evaluar desde cero; las preguntas ya respondidas quedan
+    local tot n
+    tot=$(n_objetivos)
+    for (( n = 1; n <= tot; n++ )); do
+        [ "$(en_actual "printf '%s' \"\${OBJ_TIPO[$n]:-tarea}\"")" = pregunta ] || jqw --arg n "$n" 'del(.actual.hechos[$n])'
+    done
+    echo "${V}Servidor reiniciado:${N} quedó como al empezar el reto. El reloj y las pistas siguen."
+    echo "${D}Si estabas conectado por SSH, la conexión se cortó: volvé a entrar.${N}"
+}
+
+# ── empezar, seguir, repasar ────────────────────────────────────────────────
+estado_reto() {   # ID → nuevo | guiado | libre (el modo más alto que ya superó)
+    local m; m=$(jqr --arg id "$1" '.retos[$id].modos // {} | keys | join(",")')
+    case ",$m," in *,libre,*|*,repaso,*) echo libre ;; *,guiado,*) echo guiado ;; *) echo nuevo ;; esac
+}
+proximo_reto() {   # el primero que falta hacer (guiado o libre), sin candado
+    local id e
+    while read -r id; do
+        [ -z "$(reto_faltan "$id")" ] || continue
+        e=$(estado_reto "$id")
+        [ "$e" = nuevo ] && { echo "$id"; return; }
+        [ "$e" = guiado ] && [ "$(reto_meta "$id" RETO_SOLO_GUIADO)" != 1 ] && { echo "$id"; return; }
+    done < <(retos_orden)
+}
+
+cmd_empezar() {
+    estado_init
+    local id="" modo=""
+    while (( $# )); do
+        case $1 in
+            --guiado) modo=guiado ;; --libre) modo=libre ;; --repaso) modo=repaso ;;
+            -*) die "opción desconocida: $1 (uso: server empezar [RETO] [--guiado|--libre|--repaso])" ;;
+            *) id=$1 ;;
+        esac
+        shift
+    done
+    if hay_reto && abierto; then
+        die "ya hay un reto abierto ($(act reto)): terminalo (server check), mirá la solución (server solucion) o dejalo (server salir)"
+    fi
+    if [ -z "$id" ]; then
+        id=$(proximo_reto)
+        [ -n "$id" ] || { echo "No queda ningún reto nuevo abierto. Repasá: server repaso · o mirá el mapa: server mapa"; return; }
+    fi
+    reto_archivo "$id" >/dev/null
+    local falta; falta=$(reto_faltan "$id")
+    [ -z "$falta" ] || die "el reto $id se abre cuando apruebes en el Aula: $falta"
+    if [ -z "$modo" ]; then
+        case $(estado_reto "$id") in nuevo) modo=guiado ;; guiado) modo=libre ;; *) modo=repaso ;; esac
+        [ "$(reto_meta "$id" RETO_SOLO_GUIADO)" = 1 ] && modo=guiado
+    fi
+    [ "$modo" = guiado ] || [ "$(estado_reto "$id")" != nuevo ] || die "primero hacé $id en modo guiado: server empezar $id"
+    local nivel; case $modo in guiado) nivel=0 ;; libre) nivel=1 ;; *) nivel=2 ;; esac
+    local semilla=$(( ${SRANDOM:-$RANDOM$$} % 1000000000 ))
+    local variante; variante=$(en_reto "$id" "$nivel" "$semilla" 'printf "%s" "${VARIANTE:-}"')
+    jqw --arg id "$id" --arg m "$modo" --argjson nv "$nivel" --argjson s "$semilla" --arg v "$variante" --argjson t "$(ahora)" \
+        '.actual = {reto:$id, modo:$m, nivel:$nv, semilla:$s, variante:$v, inicio:$t, estado:"abierto",
+                    guia:[], pistas:{}, respuestas:{}, hechos:{}, intentos:{}, checks:0, reinicios:0}'
+    echo "${D}Preparando el servidor (unos segundos)…${N}"
+    levantar
+    jqw --argjson t "$(ahora)" '.actual.inicio = $t'   # el reloj arranca con el servidor listo
+    cmd_mision
+}
+
+cmd_siguiente() {
+    estado_init
+    if hay_reto && abierto; then die "el reto $(act reto) sigue abierto: server check, server solucion o server salir"; fi
+    cmd_empezar
+}
+
+cmd_repaso() {
+    estado_init
+    if hay_reto && abierto; then die "el reto $(act reto) sigue abierto: server check, server solucion o server salir"; fi
+    local -a cand=(); local id
+    while read -r id; do
+        [ "$(estado_reto "$id")" = libre ] && cand+=("$(jqr --arg id "$id" '.retos[$id].ultimo // "0000"') $id")
+    done < <(retos_orden)
+    (( ${#cand[@]} )) || die "todavía no hay retos para repasar: se suman cuando superás uno en modo libre"
+    # el que hace más que no tocás (entre los dos más viejos, al azar)
+    mapfile -t cand < <(printf '%s\n' "${cand[@]}" | sort | head -n 2)
+    id=${cand[$(( RANDOM % ${#cand[@]} ))]#* }
+    cmd_empezar "$id" --repaso
+}
+
+cmd_salir() {
+    requiere_reto
+    abierto || { echo "No hay un reto abierto."; return; }
+    jqw '.actual.estado = "abandonado"'
+    echo "Dejaste el reto $(act reto). No queda como superado; podés volver con: server empezar $(act reto)"
+}
+
+# ── información ─────────────────────────────────────────────────────────────
+cmd_mapa() {
+    estado_init
+    local mod="" linea id e falta veces marca
+    echo "${B}lab-server · tu primer trabajo en la Cooperativa El Telar${N}"
+    echo "${D}○ nuevo · ◐ guiado hecho · ● libre hecho (ya entra en los repasos) · 🔒 falta una lección del Aula${N}"
+    while read -r linea; do
+        case $linea in
+            ''|'#'*) continue ;;
+            @*) mod=${linea#@}; echo; echo "${B}${C}Módulo ${mod%% *} · ${mod#* }${N}"; continue ;;
+        esac
+        id=$linea
+        [ -f "$RETOS/$id.sh" ] || { echo "  ${D}…  $id (en preparación)${N}"; continue; }
+        falta=$(reto_faltan "$id")
+        if [ -n "$falta" ]; then printf '  🔒 %-18s %s %s\n' "$id" "$(reto_meta "$id" RETO_TITULO)" "${D}(Aula: $falta)${N}"; continue; fi
+        e=$(estado_reto "$id"); veces=$(jqr --arg id "$id" '.retos[$id].veces // 0')
+        case $e in nuevo) marca="○" ;; guiado) marca="◐" ;; *) marca="${V}●${N}" ;; esac
+        printf '  %s %-18s %s %s\n' "$marca" "$id" "$(reto_meta "$id" RETO_TITULO)" "${D}$( (( veces > 0 )) && echo "· $veces vez/veces")${N}"
+    done < "$RETOS/orden.txt"
+    echo
+    if hay_reto && abierto; then echo "Reto en curso: $(act reto) ($(act modo)) · server"
+    else
+        local p; p=$(proximo_reto)
+        [ -n "$p" ] && echo "Próximo: ${B}server empezar${N} → $p" || echo "Todo lo abierto está hecho: ${B}server repaso${N}"
+    fi
+}
+
+cmd_historial() {
+    requiere_reto
+    srv_encendido
+    local desde=${1:-$(act inicio)}
+    {
+        lxc exec "$CT" -- cat "/home/$CUENTA/$HIST" 2>/dev/null </dev/null | sed "s/^/$CUENTA\t/"
+        lxc exec "$CT" -- cat "/root/$HIST" 2>/dev/null </dev/null | sed 's/^/root\t/'
+    } | tr -d '\r' | sort -s -t$'\t' -k2,2n | while IFS=$'\t' read -r u t rc cwd cmd; do
+        [[ "$t" =~ ^[0-9]+$ ]] && (( t >= desde )) || continue
+        printf '%(%H:%M:%S)T  rc=%-3s %s@%s$ %s\n' "$t" "$rc" "$u" "${cwd/#\/home\/$CUENTA/\~}" "$cmd"
+    done
+}
+
+cmd_dm() {
+    requiere_reto
+    abierto && die "server dm es material para DESPUÉS de cerrar el reto (antes sería spoiler)"
+    echo "## Reto"
+    jqr '.historial[-1] | "\(.reto) · modo \(.modo) · \(.resultado) · \(.segundos)s · pista máx: \(.pista) · checks: \(.checks)\(if .reinicios > 0 then " · reinicios: \(.reinicios)" else "" end)\nvariante: \(.variante)"'
+    echo
+    echo "## Comandos que tipeó en el servidor"
+    cmd_historial
+    echo
+    echo "## Conceptos y trampas"
+    en_actual despues
+    echo
+    echo "## Preguntas de \"por qué\""
+    en_actual preguntas
+}
+
+cmd_estado() {
+    estado_init
+    echo "${B}Tus números${N}"
+    jqr '"  retos hechos: \(.retos | length) · veces en total: \([.retos[].veces] | add // 0) · limpios: \([.historial[] | select(.resultado == "limpio")] | length)/\(.historial | length)"'
+    jqr '.historial[-5:][] | "  \(.fecha)  \(.reto) (\(.modo)): \(.resultado) en \(.segundos / 60 | floor) min"'
+}
+
+cmd_servidor() {
+    case ${1:-estado} in
+        estado)
+            if ! lxcn info "$CT" >/dev/null 2>&1; then echo "El servidor $CT todavía no existe: se arma solo con server empezar."; return; fi
+            lxcn list "$CT" -c nsS4 --format table
+            srv_tiene_limpio && echo "snapshot limpio: sí" || echo "snapshot limpio: no" ;;
+        crear) srv_base; echo "Servidor $CT listo (con snapshot limpio)." ;;
+        apagar) lxcn stop "$CT" >/dev/null 2>&1; echo "Servidor $CT apagado (server empezar lo vuelve a prender)." ;;
+        recrear)
+            [ "${2:-}" = --si ] || die "recrear borra el servidor y lo arma de cero (unos minutos). Si es lo que querés: server servidor recrear --si"
+            lxcn delete --force "$CT" >/dev/null 2>&1; srv_base; echo "Servidor $CT recreado." ;;
+        *) die "uso: server servidor [estado|crear|apagar|recrear --si]" ;;
+    esac
+}
+
+cmd_ayuda() {
+    cat <<EOF
+${B}server${N} — lab-server: agarrar soltura en un servidor, reto a reto
+
+  server mapa               los módulos y tus retos
+  server empezar [RETO]     el próximo reto (o ese): prepara el servidor y te da la misión
+  server                    la misión y los objetivos del reto en curso
+  server guia [N|lista]     la guía del reto, por partes (en modo guiado, empezá por acá)
+  server acceso             cómo entrar al servidor (ssh)
+  server responder N RESP   responde un objetivo de tipo pregunta
+  server check              revisa todos los objetivos y cierra el reto si están
+  server pista [N]          ayuda escalonada para el objetivo N (la 3 es el manual)
+  server reiniciar          deja el servidor como al empezar el reto (si rompiste algo)
+  server solucion           cierra el reto mostrando una solución
+  server siguiente          el próximo reto · server repaso: uno ya hecho, en modo repaso
+  server dm                 el después: lo que tipeaste, conceptos y preguntas
+  server historial          los comandos que tipeaste en el servidor
+  server estado · server salir · server servidor [estado|crear|apagar|recrear --si]
+
+Cada reto se hace tres veces: guiado (con la guía), libre (otros datos, sin guía) y en repasos.
+El mentor (/mentor, en Claude) te presenta los retos y revisa lo que hiciste.
+EOF
+}
+
+main() {
+    local cmd=${1:-}; shift || true
+    if [ -z "$cmd" ]; then
+        estado_init
+        if hay_reto && abierto; then cmd_mision; else cmd_ayuda; echo; cmd_mapa; fi
+        return
+    fi
+    case $cmd in
+        mapa) cmd_mapa ;;
+        empezar) cmd_empezar "$@" ;;
+        mision|misión|reto) cmd_mision ;;
+        guia|guía) cmd_guia "$@" ;;
+        acceso|conectar) estado_init; cmd_acceso ;;
+        responder) cmd_responder "$@" ;;
+        check|verificar) cmd_check ;;
+        pista) cmd_pista "$@" ;;
+        reiniciar|reset|restaurar) cmd_reiniciar ;;
+        solucion|solución|rendirse) cmd_solucion ;;
+        siguiente) cmd_siguiente ;;
+        repaso) cmd_repaso ;;
+        salir) cmd_salir ;;
+        historial) cmd_historial "$@" ;;
+        dm) cmd_dm ;;
+        estado) cmd_estado ;;
+        servidor) cmd_servidor "$@" ;;
+        ayuda|help|-h|--help) cmd_ayuda ;;
+        *) die "comando desconocido: $cmd (probá: server ayuda)" ;;
+    esac
+}
+
+[[ "${BASH_SOURCE[0]}" == "$0" ]] && main "$@"
