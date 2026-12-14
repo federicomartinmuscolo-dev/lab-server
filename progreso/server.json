@@ -1,6 +1,160 @@
 {
   "version": 1,
-  "retos": {},
-  "actual": null,
-  "historial": []
+  "retos": {
+    "pantallazo": {
+      "veces": 1,
+      "modos": {
+        "guiado": {
+          "hecho": true,
+          "fecha": "2026-12-13",
+          "mejor": 1443
+        }
+      },
+      "ultimo": "2026-12-13"
+    },
+    "quien-soy": {
+      "veces": 2,
+      "modos": {
+        "guiado": {
+          "hecho": true,
+          "fecha": "2026-12-13",
+          "mejor": 235
+        },
+        "libre": {
+          "hecho": true,
+          "fecha": "2026-12-13",
+          "mejor": 157
+        }
+      },
+      "ultimo": "2026-12-13"
+    },
+    "recursos": {
+      "veces": 3,
+      "modos": {
+        "guiado": {
+          "hecho": true,
+          "fecha": "2026-12-13",
+          "mejor": 370
+        },
+        "libre": {
+          "hecho": true,
+          "fecha": "2026-12-13",
+          "mejor": 121
+        }
+      },
+      "ultimo": "2026-12-13"
+    }
+  },
+  "actual": {
+    "reto": "recursos",
+    "modo": "libre",
+    "nivel": 1,
+    "semilla": 335351081,
+    "variante": "telar-app · gana socios · total 102 MB · socios pedidos facturas stock",
+    "inicio": 1797204980,
+    "estado": "superado",
+    "guia": [],
+    "pistas": {},
+    "respuestas": {
+      "1": "32%",
+      "2": "5360",
+      "3": "socios",
+      "4": "102"
+    },
+    "hechos": {
+      "1": true,
+      "2": true,
+      "3": true,
+      "4": true
+    },
+    "intentos": {
+      "1": 1,
+      "2": 1,
+      "3": 1,
+      "4": 1
+    },
+    "checks": 1,
+    "reinicios": 0,
+    "segundos": 121
+  },
+  "historial": [
+    {
+      "fecha": "2026-12-13",
+      "reto": "pantallazo",
+      "modo": "guiado",
+      "nivel": 0,
+      "variante": "telar-app · 4 personas (marta sofia julian nicolas) · palabra hilado-49",
+      "inicio": 1797199829,
+      "segundos": 1443,
+      "pista": 0,
+      "checks": 2,
+      "reinicios": 0,
+      "resultado": "limpio"
+    },
+    {
+      "fecha": "2026-12-13",
+      "reto": "quien-soy",
+      "modo": "guiado",
+      "nivel": 0,
+      "variante": "telar-datos · extra: contaduria · laura · /srv/pedidos de julian:respaldos",
+      "inicio": 1797202716,
+      "segundos": 235,
+      "pista": 0,
+      "checks": 1,
+      "reinicios": 0,
+      "resultado": "limpio"
+    },
+    {
+      "fecha": "2026-12-13",
+      "reto": "quien-soy",
+      "modo": "libre",
+      "nivel": 1,
+      "variante": "telar-app · extra: respaldos reportes · sofia · /srv/facturas de laura:soporte",
+      "inicio": 1797203086,
+      "segundos": 157,
+      "pista": 0,
+      "checks": 1,
+      "reinicios": 0,
+      "resultado": "limpio"
+    },
+    {
+      "fecha": "2026-12-13",
+      "reto": "recursos",
+      "modo": "guiado",
+      "nivel": 0,
+      "variante": "telar-datos · gana pedidos · total 78 MB · pedidos socios turnos",
+      "inicio": 1797203448,
+      "segundos": 370,
+      "pista": 0,
+      "checks": 1,
+      "reinicios": 0,
+      "resultado": "limpio"
+    },
+    {
+      "fecha": "2026-12-13",
+      "reto": "recursos",
+      "modo": "libre",
+      "nivel": 1,
+      "variante": "telar-web01 · gana fotos · total 96 MB · fotos turnos socios pedidos",
+      "inicio": 1797204707,
+      "segundos": 182,
+      "pista": 0,
+      "checks": 1,
+      "reinicios": 0,
+      "resultado": "guia"
+    },
+    {
+      "fecha": "2026-12-13",
+      "reto": "recursos",
+      "modo": "libre",
+      "nivel": 1,
+      "variante": "telar-app · gana socios · total 102 MB · socios pedidos facturas stock",
+      "inicio": 1797204980,
+      "segundos": 121,
+      "pista": 0,
+      "checks": 1,
+      "reinicios": 0,
+      "resultado": "limpio"
+    }
+  ]
 }
