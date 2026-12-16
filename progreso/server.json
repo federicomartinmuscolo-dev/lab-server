@@ -43,23 +43,38 @@
         }
       },
       "ultimo": "2026-12-13"
+    },
+    "mapa-del-servidor": {
+      "veces": 1,
+      "modos": {
+        "guiado": {
+          "hecho": true,
+          "fecha": "2026-12-15",
+          "mejor": 400
+        }
+      },
+      "ultimo": "2026-12-15"
     }
   },
   "actual": {
-    "reto": "recursos",
-    "modo": "libre",
-    "nivel": 1,
-    "semilla": 335351081,
-    "variante": "telar-app · gana socios · total 102 MB · socios pedidos facturas stock",
-    "inicio": 1797204980,
+    "reto": "mapa-del-servidor",
+    "modo": "guiado",
+    "nivel": 0,
+    "semilla": 100116493,
+    "variante": "telar-intranet · pedidos · puerto 8867 · log api.log · datos /var/lib/pedidos",
+    "inicio": 1797379943,
     "estado": "superado",
-    "guia": [],
+    "guia": [
+      1,
+      2,
+      3,
+      4
+    ],
     "pistas": {},
     "respuestas": {
-      "1": "32%",
-      "2": "5360",
-      "3": "socios",
-      "4": "102"
+      "1": "8867",
+      "2": "api.log",
+      "3": "/var/lib/pedidos"
     },
     "hechos": {
       "1": true,
@@ -70,12 +85,11 @@
     "intentos": {
       "1": 1,
       "2": 1,
-      "3": 1,
-      "4": 1
+      "3": 1
     },
-    "checks": 1,
+    "checks": 2,
     "reinicios": 0,
-    "segundos": 121
+    "segundos": 400
   },
   "historial": [
     {
@@ -153,6 +167,19 @@
       "segundos": 121,
       "pista": 0,
       "checks": 1,
+      "reinicios": 0,
+      "resultado": "limpio"
+    },
+    {
+      "fecha": "2026-12-15",
+      "reto": "mapa-del-servidor",
+      "modo": "guiado",
+      "nivel": 0,
+      "variante": "telar-intranet · pedidos · puerto 8867 · log api.log · datos /var/lib/pedidos",
+      "inicio": 1797379943,
+      "segundos": 400,
+      "pista": 0,
+      "checks": 2,
       "reinicios": 0,
       "resultado": "limpio"
     }
